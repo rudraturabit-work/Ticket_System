@@ -1,0 +1,423 @@
+import streamlit as st
+import requests
+from typing import Dict, Any
+
+BASE_URL = "http://127.0.0.1:5000"
+
+# ============================================================
+# PAGE CONFIG & SESSION STATE
+# ============================================================
+st.set_page_config(page_title="Ticketing System", layout="wide")
+
+if "api" not in st.session_state:
+    st.session_state.api = requests.Session()
+
+if "logged_in" not in st.session_state:
+    st.session_state.logged_in = False
+
+if "role" not in st.session_state:
+    st.session_state.role = None
+
+if "user_id" not in st.session_state:
+    st.session_state.user_id = None
+
+if "dept_id" not in st.session_state:
+    st.session_state.dept_id = None
+
+if "email" not in st.session_state:
+    st.session_state.email = None
+
+api = st.session_state.api
+
+
+
+def api_get(path: str, params: Dict = None) -> Any:
+    """GET request to backend"""
+    try:
+        r = api.get(f"{BASE_URL}{path}", params=params, timeout=5)
+        r.raise_for_status()
+        return r.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"API Error: {str(e)}")
+        return None
+
+
+def api_post(path: str, payload: Dict = None) -> Any:
+    """POST request to backend"""
+    try:
+        r = api.post(f"{BASE_URL}{path}", json=payload, timeout=5)
+        r.raise_for_status()
+        return r.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"API Error: {str(e)}")
+        return None
+
+
+def api_put(path: str, payload: Dict = None) -> Any:
+    """PUT request to backend"""
+    try:
+        r = api.put(f"{BASE_URL}{path}", json=payload, timeout=5)
+        r.raise_for_status()
+        return r.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"API Error: {str(e)}")
+        return None
+
+
+def logout():
+    """Logout user and clear session"""
+    try:
+        api_post("/logout", {})
+    except Exception:
+        pass
+    st.session_state.clear()
+    st.rerun()
+
+
+# ============================================================
+# LOGIN / REGISTER PAGE
+# ============================================================
+def show_login_register():
+    """Display login and register tabs"""
+    st.title("🎫 Ticketing System")
+    
+    login_tab, register_tab = st.tabs(["Login", "Register"])
+
+    with login_tab:
+        st.subheader("Login")
+        email = st.text_input("Email", key="login_email")
+        password = st.text_input("Password", type="password", key="login_password")
+
+        if st.button("Login", key="login_btn"):
+            if not email or not password:
+                st.error("Please fill in all fields")
+            else:
+                response = api_post("/login", {
+                    "email": email,
+                    "password": password
+                })
+                
+                if response:
+                    st.session_state.logged_in = True
+                    st.session_state.email = email
+                    st.session_state.role = response.get("role")
+                    st.session_state.user_id = response.get("user_id")
+                    st.session_state.dept_id = response.get("dept_id")
+                    
+                    st.success(f"Logged in as {st.session_state.role}")
+                    st.rerun()
+                else:
+                    st.error("Invalid credentials")
+
+    with register_tab:
+        st.subheader("Register")
+        username = st.text_input("Username", key="reg_username")
+        email = st.text_input("Email", key="reg_email")
+        password = st.text_input("Password", type="password", key="reg_password")
+        confirm_password = st.text_input("Confirm Password", type="password", key="reg_confirm")
+
+        if st.button("Register", key="register_btn"):
+            if not all([username, email, password, confirm_password]):
+                st.error("Please fill in all fields")
+            elif password != confirm_password:
+                st.error("Passwords do not match")
+            else:
+                response = api_post("/register", {
+                    "username": username,
+                    "email": email,
+                    "password": password,
+                    "confirm_password": confirm_password
+                })
+                
+                if response:
+                    st.success("Registered successfully! Please login.")
+                else:
+                    st.error("Registration failed")
+
+
+# ============================================================
+# CUSTOMER DASHBOARD
+# ============================================================
+def show_customer_dashboard():
+    """Customer role dashboard"""
+    st.title("🧑 Customer Dashboard")
+    
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        st.subheader("My Tickets")
+    with col2:
+        if st.button("Logout", key="logout_btn"):
+            logout()
+    
+    # Fetch tickets
+    tickets = api_get("/tickets/me")
+    
+    if not tickets:
+        st.info("No tickets yet.")
+    else:
+        for t in tickets:
+            with st.expander(
+                f"#{t.get('ticket_id', 'N/A')} — {t.get('subject', 'N/A')} — {t.get('status', 'N/A')}"
+            ):
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.write(f"**Priority:** {t.get('priority', 'N/A')}")
+                    st.write(f"**Status:** {t.get('status', 'N/A')}")
+                with col2:
+                    st.write(f"**Created:** {t.get('created_at', 'N/A')}")
+                    st.write(f"**Updated:** {t.get('updated_at', 'N/A')}")
+                
+                st.write(f"**Description:** {t.get('description', 'N/A')}")
+
+    st.divider()
+    st.subheader("➕ Create New Ticket")
+
+    with st.form("create_ticket_customer"):
+        title = st.text_input("Title")
+        description = st.text_area("Description")
+        priority = st.selectbox("Priority", ["LOW", "MEDIUM", "HIGH", "URGENT"])
+
+        if st.form_submit_button("Create Ticket"):
+            if not title or not description:
+                st.error("Please fill in all fields")
+            else:
+                response = api_post("/ticket", {
+                    "title": title,
+                    "description": description,
+                    "priority": priority
+                })
+                
+                if response:
+                    st.success("Ticket created successfully!")
+                    st.rerun()
+
+
+# ============================================================
+# LOCAL AGENT DASHBOARD
+# ============================================================
+def show_local_agent_dashboard():
+    """Local (triage) agent dashboard"""
+    st.title("🧭 Local Agent Dashboard")
+    
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        st.subheader("Unassigned Tickets")
+    with col2:
+        if st.button("Logout", key="logout_btn"):
+            logout()
+    
+    # Search and filter
+    search_email = st.text_input("Search by customer email")
+    
+    if search_email:
+        tickets = api_get("/tickets/search", {"email": search_email})
+    else:
+        tickets = api_get("/tickets/all")
+    
+    if not tickets:
+        st.info("No tickets found.")
+    else:
+        for t in tickets:
+            with st.expander(
+                f"#{t.get('ticket_id', 'N/A')} — {t.get('subject', 'N/A')}"
+            ):
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.write(f"**Customer:** {t.get('customer_email', 'N/A')}")
+                    st.write(f"**Priority:** {t.get('priority', 'N/A')}")
+                with col2:
+                    st.write(f"**Status:** {t.get('status', 'N/A')}")
+                    st.write(f"**Created:** {t.get('created_at', 'N/A')}")
+                
+                st.write(f"**Description:** {t.get('description', 'N/A')}")
+
+                with st.form(f"triage_{t.get('ticket_id', 'form')}"):
+                    dept_id = st.number_input("Department ID", min_value=1, value=1)
+                    assigned_agent_id = st.number_input("Assign to Agent ID", min_value=1, value=1)
+                    priority = st.selectbox(
+                        "Update Priority",
+                        ["LOW", "MEDIUM", "HIGH", "URGENT"],
+                        key=f"priority_{t.get('ticket_id')}"
+                    )
+
+                    if st.form_submit_button("Assign to Department", key=f"assign_{t.get('ticket_id')}"):
+                        response = api_post("/ticket/triage", {
+                            "ticket_id": t.get("ticket_id"),
+                            "dept_id": int(dept_id),
+                            "assigned_agent_id": int(assigned_agent_id),
+                            "priority": priority
+                        })
+                        
+                        if response:
+                            st.success("Ticket assigned successfully!")
+                            st.rerun()
+
+    st.divider()
+    st.subheader("➕ Create Ticket (On Behalf of Customer)")
+
+    with st.form("create_ticket_agent"):
+        customer_email = st.text_input("Customer Email")
+        title = st.text_input("Title")
+        description = st.text_area("Description")
+        priority = st.selectbox("Priority", ["LOW", "MEDIUM", "HIGH", "URGENT"], key="agent_priority")
+
+        if st.form_submit_button("Create Ticket"):
+            if not all([customer_email, title, description]):
+                st.error("Please fill in all fields")
+            else:
+                response = api_post("/ticket", {
+                    "customer_email": customer_email,
+                    "title": title,
+                    "description": description,
+                    "priority": priority
+                })
+                
+                if response:
+                    st.success("Ticket created successfully!")
+                    st.rerun()
+
+
+# ============================================================
+# DEPARTMENT AGENT DASHBOARD
+# ============================================================
+def show_dept_agent_dashboard():
+    """Department agent dashboard"""
+    st.title("🧑‍💻 Department Agent Dashboard")
+    
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        st.subheader(f"My Assigned Tickets (Dept: {st.session_state.dept_id})")
+    with col2:
+        if st.button("Logout", key="logout_btn"):
+            logout()
+
+    # Fetch assigned tickets
+    tickets = api_get("/tickets/assigned")
+
+    if not tickets:
+        st.info("No assigned tickets.")
+    else:
+        for t in tickets:
+            with st.expander(
+                f"#{t.get('ticket_id', 'N/A')} — {t.get('subject', 'N/A')} — {t.get('status', 'N/A')}"
+            ):
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.write(f"**Customer:** {t.get('customer_email', 'N/A')}")
+                    st.write(f"**Priority:** {t.get('priority', 'N/A')}")
+                with col2:
+                    st.write(f"**Status:** {t.get('status', 'N/A')}")
+                    st.write(f"**Created:** {t.get('created_at', 'N/A')}")
+                
+                st.write(f"**Description:** {t.get('description', 'N/A')}")
+
+                with st.form(f"update_status_{t.get('ticket_id', 'form')}"):
+                    new_status = st.selectbox(
+                        "Update Status",
+                        ["IN_PROGRESS", "RESOLVED", "CLOSED"],
+                        key=f"status_{t.get('ticket_id')}"
+                    )
+
+                    if st.form_submit_button("Update Status", key=f"btn_{t.get('ticket_id')}"):
+                        response = api_post("/ticket/status", {
+                            "ticket_id": t.get("ticket_id"),
+                            "status": new_status
+                        })
+                        
+                        if response:
+                            st.success("Status updated successfully!")
+                            st.rerun()
+
+
+# ============================================================
+# ADMIN DASHBOARD
+# ============================================================
+def show_admin_dashboard():
+    """Admin dashboard with full control"""
+    st.title("🛡 Admin Dashboard")
+    
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        st.subheader("All Tickets")
+    with col2:
+        if st.button("Logout", key="logout_btn"):
+            logout()
+
+    # Fetch all tickets
+    tickets = api_get("/tickets/all")
+
+    if not tickets:
+        st.info("No tickets found.")
+    else:
+        for t in tickets:
+            with st.expander(
+                f"#{t.get('ticket_id', 'N/A')} — {t.get('subject', 'N/A')}"
+            ):
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.write(f"**Customer:** {t.get('customer_email', 'N/A')}")
+                    st.write(f"**Assigned Agent:** {t.get('assigned_agent_id', 'Unassigned')}")
+                with col2:
+                    st.write(f"**Priority:** {t.get('priority', 'N/A')}")
+                    st.write(f"**Status:** {t.get('status', 'N/A')}")
+                with col3:
+                    st.write(f"**Department:** {t.get('dept_id', 'N/A')}")
+                    st.write(f"**Created:** {t.get('created_at', 'N/A')}")
+                
+                st.write(f"**Description:** {t.get('description', 'N/A')}")
+
+                with st.form(f"admin_update_{t.get('ticket_id', 'form')}"):
+                    priority_options = ["LOW", "MEDIUM", "HIGH", "URGENT"]
+                    current_priority = t.get("priority", "LOW")
+                    priority_index = priority_options.index(current_priority) if current_priority in priority_options else 0
+
+                    status_options = ["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"]
+                    current_status = t.get("status", "OPEN")
+                    status_index = status_options.index(current_status) if current_status in status_options else 0
+
+                    new_priority = st.selectbox(
+                        "Priority",
+                        priority_options,
+                        index=priority_index,
+                        key=f"admin_priority_{t.get('ticket_id')}"
+                    )
+                    new_status = st.selectbox(
+                        "Status",
+                        status_options,
+                        index=status_index,
+                        key=f"admin_status_{t.get('ticket_id')}"
+                    )
+
+                    if st.form_submit_button("Update Ticket", key=f"admin_update_btn_{t.get('ticket_id')}"):
+                        response = api_post("/admin/ticket/update", {
+                            "ticket_id": t.get("ticket_id"),
+                            "priority": new_priority,
+                            "status": new_status
+                        })
+                        
+                        if response:
+                            st.success("Ticket updated successfully!")
+                            st.rerun()
+
+
+# ============================================================
+# MAIN APP FLOW
+# ============================================================
+if not st.session_state.logged_in:
+    show_login_register()
+else:
+    role = st.session_state.role
+    dept_id = st.session_state.dept_id
+
+    if role == "Customer":
+        show_customer_dashboard()
+    elif role == "Agent" and dept_id is None:
+        show_local_agent_dashboard()
+    elif role == "Agent" and dept_id is not None:
+        show_dept_agent_dashboard()
+    elif role == "Admin":
+        show_admin_dashboard()
+    else:
+        st.error("Unknown role. Please logout and login again.")
+        if st.button("Logout"):
+            logout()
