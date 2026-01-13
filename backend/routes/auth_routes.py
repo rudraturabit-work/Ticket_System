@@ -1,5 +1,5 @@
 import mysql.connector
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, jsonify, request, session, current_app
 from flask_pydantic import validate
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -164,7 +164,7 @@ def update_my_ticket(body: TicketValidation):
 @auth_bp.route("/tickets/me", methods=["GET"])
 @login_required
 def get_my_tickets():
-    cursor = db.cursor(dictionary=True)
+    cursor = db.cursor()
     try:
         cursor.execute(
             """
@@ -180,12 +180,20 @@ def get_my_tickets():
             FROM tickets t
             LEFT JOIN departments d ON t.dept_id = d.dept_id
             LEFT JOIN customers a ON t.assigned_agent_id = a.CustomerID
-            WHERE t.CustomerID = %s
+            WHERE t.customer_id = %s
             ORDER BY t.created_at DESC
             """,
             (session["user_id"],)
         )
-        return jsonify(cursor.fetchall()), 200
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
+
+        data = [dict(zip(columns, row)) for row in rows]
+        return jsonify(data), 200
+
+    except Exception as e:
+        current_app.logger.exception(e)
+        return jsonify({"debug_error": str(e)}), 500
     finally:
         cursor.close()
 
@@ -203,29 +211,43 @@ def triage_ticket(body: TriggerTicketUpdateValidation):
 
     cursor = db.cursor()
     try:
+
+        cursor.execute(
+            "SELECT role FROM customers WHERE CustomerID=%s",
+            (body.assigned_agent_id,)
+        )
+        agent = cursor.fetchone()
+
+        if not agent or agent[0] != "Agent":
+            return jsonify({
+                "error": "Invalid agent",
+                "description": "Selected user is not an agent"
+            }), 400
+
         cursor.execute(
             """
-            SELECT 1
-            FROM customers
-            WHERE CustomerID=%s AND role='Agent' AND dept_id=%s
+            UPDATE customers
+            SET dept_id = %s
+            WHERE CustomerID = %s AND dept_id IS NULL
             """,
-            (body.assigned_agent_id, body.dept_id)
+            (body.dept_id, body.assigned_agent_id)
         )
-
-        if not cursor.fetchone():
-            return jsonify({"error": "Agent does not belong to department"}), 400
 
         cursor.execute(
             """
             UPDATE tickets
-            SET priority=%s, dept_id=%s, assigned_agent_id=%s, status='IN_PROGRESS'
-            WHERE ticket_id=%s
+            SET
+                priority = %s,
+                dept_id = %s,
+                assigned_agent_id = %s,
+                status = 'IN_PROGRESS'
+            WHERE ticket_id = %s
             """,
             (
                 body.priority.value,
                 body.dept_id,
                 body.assigned_agent_id,
-                body.ticket_id,
+                body.ticket_id
             )
         )
 
@@ -233,9 +255,9 @@ def triage_ticket(body: TriggerTicketUpdateValidation):
             return jsonify({"error": "Ticket not found"}), 404
 
         db.commit()
-        return jsonify({"message": "Ticket triaged"}), 200
+        return jsonify({"message": "Ticket triaged successfully"}), 200
 
-    except mysql.connector.Error as e:
+    except Exception as e:
         db.rollback()
         return jsonify({"error": str(e)}), 500
     finally:
@@ -289,13 +311,25 @@ def admin_update_ticket(body: AdminTicketUpdateValidation):
         if body.priority:
             updates.append("priority=%s")
             values.append(body.priority.value)
+
         if body.status:
             updates.append("status=%s")
             values.append(body.status.value)
+
         if body.dept_id:
+            cursor.execute("SELECT 1 FROM departments WHERE dept_id=%s", (body.dept_id,))
+            if not cursor.fetchone():
+                return jsonify({"error": "Invalid department"}), 400
             updates.append("dept_id=%s")
             values.append(body.dept_id)
+
         if body.assigned_agent_id:
+            cursor.execute(
+                "SELECT 1 FROM customers WHERE CustomerID=%s AND role='Agent'",
+                (body.assigned_agent_id,)
+            )
+            if not cursor.fetchone():
+                return jsonify({"error": "Invalid agent"}), 400
             updates.append("assigned_agent_id=%s")
             values.append(body.assigned_agent_id)
 
@@ -309,27 +343,26 @@ def admin_update_ticket(body: AdminTicketUpdateValidation):
             tuple(values)
         )
 
-        db.commit()
-        return jsonify({"message": "Admin updated ticket"}), 200
+        if cursor.rowcount == 0:
+            return jsonify({"error": "Ticket not found"}), 404
 
-    except mysql.connector.Error as e:
+        db.commit()
+        return jsonify({"message": "Ticket updated"}), 200
+
+    except Exception as e:
         db.rollback()
         return jsonify({"error": str(e)}), 500
     finally:
         cursor.close()
 
-
 # ==================================================
 # TICKET VIEWS
 # ==================================================
 
+
 @auth_bp.route("/tickets/all", methods=["GET"])
 @login_required
 def get_all_tickets():
-    role = session.get("role")
-    if role not in ("Agent", "Admin"):
-        return jsonify({"error": "Forbidden"}), 403
-
     cursor = db.cursor(dictionary=True)
     try:
         cursor.execute(
@@ -337,27 +370,28 @@ def get_all_tickets():
             SELECT
                 t.ticket_id,
                 t.subject,
+                t.description,
                 t.priority,
                 t.status,
                 t.created_at,
-                c.email AS customer_email
+
+                c.Email AS customer_email,
+
+                a.Name AS agent_name,
+                d.dept_name
+
             FROM tickets t
-            JOIN customers c
-                ON t.customer_id = c.CustomerID
+            JOIN customers c ON t.customer_id = c.CustomerID
+            LEFT JOIN customers a ON t.assigned_agent_id = a.CustomerID
+            LEFT JOIN departments d ON t.dept_id = d.dept_id
+
             ORDER BY t.created_at DESC
             """
         )
-
-        tickets = cursor.fetchall()
-        return jsonify(tickets), 200
-
-    except Exception as e:
-        # THIS is critical for debugging
-        print("ERROR in /tickets/all:", e)
-        return jsonify({"error": str(e)}), 500
-
+        return jsonify(cursor.fetchall()), 200
     finally:
         cursor.close()
+
 
 
 @auth_bp.route("/tickets/assigned", methods=["GET"])
@@ -409,6 +443,68 @@ def search_tickets():
             ORDER BY t.created_at DESC
             """,
             (f"%{email}%",)
+        )
+        return jsonify(cursor.fetchall()), 200
+    finally:
+        cursor.close()
+
+
+@auth_bp.route("/departments", methods=["GET"])
+@login_required
+def get_departments():
+    cursor = db.cursor(dictionary=True)
+    try:
+        cursor.execute("""
+            SELECT dept_id, dept_name
+            FROM departments
+            ORDER BY dept_name
+        """)
+        return jsonify(cursor.fetchall()), 200
+    finally:
+        cursor.close()
+
+
+@auth_bp.route("/agents", methods=["GET"])
+@login_required
+def get_agents():
+    cursor = db.cursor(dictionary=True)
+    try:
+        cursor.execute("""
+            SELECT
+                CustomerID,
+                Name,
+                Email,
+                dept_id
+            FROM customers
+            WHERE role = 'Agent'
+            ORDER BY Name
+        """)
+        return jsonify(cursor.fetchall()), 200
+    finally:
+        cursor.close()
+
+
+@auth_bp.route("/tickets/unassigned", methods=["GET"])
+@login_required
+def get_unassigned_tickets():
+    cursor = db.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT
+                t.ticket_id,
+                t.subject,
+                t.description,
+                t.priority,
+                t.status,
+                t.created_at,
+                c.Email AS customer_email
+            FROM tickets t
+            JOIN customers c ON t.customer_id = c.CustomerID
+            WHERE t.assigned_agent_id IS NULL
+              AND t.status = 'OPEN'
+            ORDER BY t.created_at ASC
+            """
         )
         return jsonify(cursor.fetchall()), 200
     finally:
