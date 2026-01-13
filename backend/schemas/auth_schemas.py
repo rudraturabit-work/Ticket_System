@@ -52,3 +52,9 @@ class AdminTicketUpdateValidation(BaseModel):
     status: Optional[TicketStatus] = None
     dept_id: Optional[int] = None
     assigned_agent_id: Optional[int] = None
+
+class TriageTicketCreateValidation(BaseModel):
+    customer_id: int
+    subject: str
+    description: str
+    priority: TicketPriority

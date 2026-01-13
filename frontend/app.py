@@ -28,6 +28,8 @@ if "email" not in st.session_state:
     st.session_state.email = None
 if "refresh" not in st.session_state:
     st.session_state.refresh = False
+if "triage_form_key" not in st.session_state:
+    st.session_state.triage_form_key = "triage_create_ticket"
 
 api = st.session_state.api
 
@@ -104,17 +106,39 @@ def show_login_register():
                     "password": password
                 })
 
-                if response:
-                    st.session_state.logged_in = True
-                    st.session_state.email = email
-                    st.session_state.role = response.get("role")
-                    st.session_state.user_id = response.get("user_id")
-                    st.session_state.dept_id = response.get("dept_id")
+                if response is None:
+                    st.error("Server error. Please try again.")
+                    return
 
-                    st.success(f"Logged in as {st.session_state.role}")
-                    st.rerun()
-                else:
-                    st.error("Invalid credentials")
+
+                if response.get("error"):
+                    st.error(response["error"])
+                    return
+
+
+                required_fields = ["user_id", "role"]
+                missing = [f for f in required_fields if not response.get(f)]
+                if missing:
+                    st.error(f"Login response missing fields: {missing}")
+                    return
+
+
+                required_fields = ["user_id", "role"]
+                missing = [f for f in required_fields if not response.get(f)]
+                if missing:
+                    st.error(f"Login response missing fields: {missing}")
+                    st.stop()
+
+                # ✅ Set session state
+                st.session_state.logged_in = True
+                st.session_state.user_id = response["user_id"]
+                st.session_state.email = response.get("email", email)
+                st.session_state.role = response["role"]
+                st.session_state.dept_id = response.get("dept_id")
+                st.session_state.is_triage = bool(response.get("is_triage", False))
+
+                st.success(f"Logged in as {st.session_state.role}")
+                st.rerun()
 
     with register_tab:
         st.subheader("Register")
@@ -152,7 +176,6 @@ def show_customer_dashboard():
     with col2:
         if st.button("Logout", key="logout_btn"):
             logout()
-
 
     tickets = api_get("/tickets/me")
 
@@ -196,86 +219,161 @@ def show_customer_dashboard():
                     st.rerun()
 
 
-
 def show_local_agent_dashboard():
+    # 🔐 Authorization
+    if st.session_state.get("role") != "Agent" or not st.session_state.get("is_triage"):
+        st.error("Unauthorized")
+        st.stop()
+
     st.title("🧭 Local Agent Dashboard")
 
-    col1, col2 = st.columns([4, 1])
-    with col1:
-        st.subheader("Unassigned Tickets")
-    with col2:
-        if st.button("Logout"):
-            logout()
+    if st.button("Logout"):
+        logout()
 
-
+    # -------------------- LOAD DATA (FIRST) --------------------
+    customers = api_get("/customers")
     departments = api_get("/departments") or []
     agents = api_get("/agents") or []
-
-    dept_map = {d["dept_name"]: d for d in departments}
-    agent_map = {f"{a['Name']} ({a['Email']})": a for a in agents}
-
-
     tickets = api_get("/tickets/unassigned")
+
+    if customers is None:
+        st.error("Failed to load customers")
+        return
+
+    # -------------------- CUSTOMERS --------------------
+    st.subheader("👥 Registered Customers")
+
+    with st.expander("View Customers"):
+        for c in customers:
+            st.write(f"**{c['Name']}** — {c['Email']}")
+
+    # -------------------- CREATE TICKET --------------------
+    st.subheader("➕ Create Ticket for Customer")
+
+    customer_map = {
+        f"{c['Name']} ({c['Email']})": c["CustomerID"]
+        for c in customers
+    }
+
+    with st.form("triage_create_ticket"):
+        selected_customer = st.selectbox(
+            "Select Customer",
+            list(customer_map.keys())
+        )
+        subject = st.text_input("Subject")
+        description = st.text_area("Description")
+        priority = st.selectbox(
+            "Priority",
+            ["LOW", "MEDIUM", "HIGH", "URGENT"]
+        )
+
+        if st.form_submit_button("Create Ticket"):
+            if not subject or not description:
+                st.error("All fields are required")
+            else:
+                response = api_post(
+                    "/ticket/create/triage",
+                    {
+                        "customer_id": customer_map[selected_customer],
+                        "subject": subject,
+                        "description": description,
+                        "priority": priority
+                    }
+                )
+
+                if response is None:
+                    st.error("Server error. Please try again.")
+                elif response.get("error"):
+                    st.error(response["error"])
+                else:
+                    st.success("Ticket created successfully!")
+                    st.rerun()
+
+    # -------------------- UNASSIGNED TICKETS --------------------
+
 
     if not tickets:
         st.info("No unassigned tickets.")
         return
 
+    dept_map = {d["dept_name"]: d for d in departments}
+
     for t in tickets:
         with st.expander(f"🎫 #{t['ticket_id']} — {t['subject']}"):
-            col1, col2 = st.columns(2)
+            with st.expander(f"🎫 #{t['ticket_id']} — {t['subject']}"):
+                col1, col2 = st.columns(2)
 
-            with col1:
-                st.write("**Customer**")
-                st.write(t.get("customer_email", "N/A"))
+                with col1:
+                    st.write("**Customer**")
+                    st.write(t.get("customer_email", "N/A"))
 
-                st.write("**Description**")
-                st.info(t.get("description", "N/A"))
+                    st.write("**Description**")
+                    st.info(t.get("description", "N/A"))
 
-            with col2:
-                st.write("**Priority**")
-                st.write(t.get("priority", "N/A"))
+                with col2:
+                    st.write("**Current Priority**")
+                    st.write(t.get("priority", "N/A"))
 
-                st.write("**Created At**")
-                st.write(t.get("created_at", "N/A"))
+                    st.write("**Created At**")
+                    st.write(t.get("created_at", "N/A"))
 
-            st.markdown("---")
+                st.markdown("---")
 
-            with st.form(f"triage_{t['ticket_id']}"):
-                dept_name = st.selectbox(
-                    "Department",
-                    list(dept_map.keys()),
-                    key=f"dept_{t['ticket_id']}"
-                )
+                with st.form(f"triage_assign_{t['ticket_id']}"):
+                    # Department selection
+                    dept_name = st.selectbox(
+                        "Department",
+                        list(dept_map.keys()),
+                        key=f"dept_{t['ticket_id']}"
+                    )
 
-                agent_label = st.selectbox(
-                    "Assign Agent",
-                    list(agent_map.keys()),
-                    key=f"agent_{t['ticket_id']}"
-                )
+                    # Filter agents by department
+                    dept_agents = [
+                        a for a in agents
+                        if a.get("dept_id") == dept_map[dept_name]["dept_id"]
+                    ]
 
-                priority = st.selectbox(
-                    "Priority",
-                    ["LOW", "MEDIUM", "HIGH", "URGENT"],
-                    index=1,
-                    key=f"priority_{t['ticket_id']}"
-                )
+                    agent_map = {
+                        f"{a['Name']} ({a['Email']})": a
+                        for a in dept_agents
+                    }
 
-                submitted = st.form_submit_button("Assign Ticket")
-
-                if submitted:
-                    response = api_post("/ticket/triage", {
-                        "ticket_id": t["ticket_id"],
-                        "dept_id": dept_map[dept_name]["dept_id"],
-                        "assigned_agent_id": agent_map[agent_label]["CustomerID"],
-                        "priority": priority
-                    })
-
-                    if response.get("error"):
-                        st.error(response.get("description", response["error"]))
+                    if not agent_map:
+                        st.warning("No agents available for this department.")
+                        submitted = st.form_submit_button("Assign Ticket", disabled=True)
                     else:
-                        st.success("Ticket assigned successfully!")
-                        st.rerun()
+                        agent_label = st.selectbox(
+                            "Assign Agent",
+                            list(agent_map.keys())
+                        )
+
+                        priority = st.selectbox(
+                            "Priority",
+                            ["LOW", "MEDIUM", "HIGH", "URGENT"],
+                            index=1
+                        )
+
+                        submitted = st.form_submit_button("Assign Ticket")
+
+                    if submitted:
+                        response = api_post(
+                            "/ticket/triage",
+                            {
+                                "ticket_id": t["ticket_id"],
+                                "dept_id": dept_map[dept_name]["dept_id"],
+                                "assigned_agent_id": agent_map[agent_label]["CustomerID"],
+                                "priority": priority
+                            }
+                        )
+
+                        if response is None:
+                            st.error("Server error. Please try again.")
+                        elif response.get("error"):
+                            st.error(response["error"])
+                        else:
+                            st.success("Ticket assigned successfully!")
+                            st.rerun()
+
 
 # ============================================================
 # DEPARTMENT AGENT DASHBOARD
@@ -336,6 +434,8 @@ if "refresh_tickets" not in st.session_state:
     st.session_state.refresh_tickets = False
 from collections import Counter
 import pandas as pd
+
+
 def show_admin_dashboard():
     """Admin dashboard with full control (ADMIN ONLY)"""
 
@@ -522,25 +622,115 @@ def show_admin_dashboard():
                         st.session_state.refresh_tickets = True
                         st.rerun()
 
+def show_agent_dashboard():
+    """Personal dashboard for support agents (NON-triage)"""
+
+    # 🔐 Hard security check
+    if (
+        st.session_state.get("role") != "Agent"
+        or st.session_state.get("is_triage")
+    ):
+        st.error("Unauthorized")
+        st.stop()
+
+    st.title("🎧 My Assigned Tickets")
+
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        st.subheader("Tickets Assigned to Me")
+    with col2:
+        if st.button("Logout"):
+            logout()
+
+    # Fetch assigned tickets
+    tickets = api_get("/tickets/assigned/me") or []
+
+    if not tickets:
+        st.info("No tickets assigned to you yet.")
+        return
+
+    for t in tickets:
+        with st.expander(f"🎫 #{t['ticket_id']} — {t['subject']}"):
+            st.write(f"**Customer:** {t.get('customer_email', 'N/A')}")
+            st.write(f"**Created:** {t.get('created_at', 'N/A')}")
+
+            st.markdown("---")
+
+            st.write("**Description**")
+            st.info(t.get("description", "N/A"))
+
+            st.markdown("---")
+
+            # -------- Agent Update Form --------
+            with st.form(f"agent_update_{t['ticket_id']}"):
+                priority_options = ["LOW", "MEDIUM", "HIGH", "URGENT"]
+                status_options = ["OPEN", "IN_PROGRESS", "RESOLVED"]
+
+                new_priority = st.selectbox(
+                    "Priority",
+                    priority_options,
+                    index=priority_options.index(t["priority"])
+                    if t.get("priority") in priority_options else 0,
+                    key=f"agent_priority_{t['ticket_id']}"
+                )
+
+                new_status = st.selectbox(
+                    "Status",
+                    status_options,
+                    index=status_options.index(t["status"])
+                    if t.get("status") in status_options else 0,
+                    key=f"agent_status_{t['ticket_id']}"
+                )
+
+                submitted = st.form_submit_button("Update Ticket")
+
+                if submitted:
+                    response = api_post(
+                        "/agent/ticket/update",
+                        {
+                            "ticket_id": t["ticket_id"],
+                            "priority": new_priority,
+                            "status": new_status,
+                        },
+                    )
+
+                    if response is None:
+                        st.error("Server error. Please try again.")
+                    elif response.get("error"):
+                        st.error(response["error"])
+                    else:
+                        st.success("Ticket updated successfully!")
+                        st.rerun()
+
 
 # ============================================================
 # MAIN APP FLOW
 # ============================================================
-if not st.session_state.logged_in:
-    show_login_register()
-else:
-    role = st.session_state.role
-    dept_id = st.session_state.dept_id
 
-    if role == "Customer":
-        show_customer_dashboard()
-    elif role == "Agent" and dept_id is None:
-        show_local_agent_dashboard()
-    elif role == "Agent" and dept_id is not None:
-        show_dept_agent_dashboard()
-    elif role == "Admin":
+
+def main_router():
+    if not st.session_state.logged_in:
+        show_login_register()
+        return
+
+    role = st.session_state.role
+    is_triage = st.session_state.get("is_triage")
+    dept_id = st.session_state.get("dept_id")
+
+    if role == "Admin":
         show_admin_dashboard()
+
+    elif role == "Agent" and is_triage:
+        show_local_agent_dashboard()
+
+    elif role == "Agent" and dept_id is not None:
+        show_agent_dashboard()
+
+    elif role == "Customer":
+        show_customer_dashboard()
+
     else:
-        st.error("Unknown role. Please logout and login again.")
+        st.error("Misconfigured account. Contact admin.")
         if st.button("Logout"):
             logout()
+main_router()
